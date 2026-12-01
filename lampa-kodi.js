@@ -37,7 +37,12 @@
 
   function handleTorrentEvent(event) {
     if (!active || !event) return;
-    if (event.type === 'list_close') release(active);
+    if (event.type === 'list_close') {
+      var session = active;
+      release(session);
+      if (session.dismiss) session.dismiss();
+      return;
+    }
     if (event.type === 'onlong' && event.element && event.element.torrent_hash === active.key &&
         Array.isArray(event.menu)) {
       // The TV has no playable URL for a file that lives on the private receiver.
@@ -54,7 +59,7 @@
     return path.replace(/[&<>"']/g, function (character) { return entities[character]; });
   }
 
-  function open(hash, movie, files, select) {
+  function open(hash, movie, files, select, dismiss) {
     var torrent = lampa.Torrent;
     var server = lampa.Torserver;
     var listener = lampa.Listener;
@@ -77,7 +82,7 @@
     }
 
     if (active) release(active);
-    var session = {key: 'lampa-kodi-' + (++sequence), indexes: indexes, select: select,
+    var session = {key: 'lampa-kodi-' + (++sequence), indexes: indexes, select: select, dismiss: dismiss,
       expires: Date.now() + 10 * 60 * 1000, wrappers: []};
     active = session;
     var startup = [];
@@ -214,7 +219,10 @@
     var player = lampa.Player;
     if (player.play.lampaKodiRelay) return true;
     var stockPlay = player.play;
-    var busy = false;
+    var pending = null;
+    var cancellation = null;
+    var capabilities = null;
+    var selectionVersion = 0;
     var stockPicker = createStockTorrentPicker && createStockTorrentPicker(lampa, notify);
 
     function language() {
@@ -291,10 +299,10 @@
       }
       var xhr = new env.XMLHttpRequest();
       var settled = false;
-      function finish(error, result, detail, transportError) {
+      function finish(error, result, detail, transportError, code) {
         if (settled) return;
         settled = true;
-        done(error, result, config, detail, transportError);
+        done(error, result, config, detail, transportError, code);
       }
       function unavailable() { finish('Приймач Kodi недоступний. Перевірте адресу та підключення.', null, null, true); }
       try {
@@ -309,7 +317,8 @@
           if (xhr.status >= 200 && xhr.status < 300 && result && result.ok === true) finish('', result);
           else if (xhr.status === 401 || xhr.status === 403) finish('Приймач Kodi відхилив ключ або джерело запиту.');
           else finish('Приймач Kodi не виконав запит.', null,
-            result && typeof result.error === 'string' ? result.error.slice(0, 200) : '');
+            result && typeof result.error === 'string' ? result.error.slice(0, 200) : '', false,
+            xhr.status === 409 && result && result.code);
         };
         xhr.send(method === 'POST' ? JSON.stringify(data) : null);
       } catch (error) { if (!settled) unavailable(); }
@@ -343,34 +352,60 @@
       } catch (error) { finish(false); }
     }
 
-    function prepareReceiver(route, expected, ready, failed) {
+    function sameReceiver(first, second) {
+      return first && second && first.address === second.address && first.key === second.key;
+    }
+
+    function rememberCapabilities(receiver, status) {
+      capabilities = {receiver: receiver, cancel: status.cancel_pending === true};
+    }
+
+    function operationId() {
+      if (!env.crypto || typeof env.crypto.getRandomValues !== 'function') return '';
+      try {
+        var bytes = env.crypto.getRandomValues(new Uint8Array(16));
+        var id = '';
+        for (var i = 0; i < bytes.length; i++) id += ('0' + bytes[i].toString(16)).slice(-2);
+        return id;
+      } catch (error) { return ''; }
+    }
+
+    function prepareReceiver(route, receiver, operation, active, ready, failed) {
       var canSuspend = route === '/v1/play' || route === '/v1/play-file';
       var needsReceiver = canSuspend || route === '/v1/prepare' || route === '/v1/status';
       var config = wakeSettings();
-      var receiver = expected || pairing();
-      if (!needsReceiver || !config.address || !config.key) return ready(false);
+      var canWake = needsReceiver && config.address && config.key;
+      var needCapabilities = operation && (!capabilities || !sameReceiver(capabilities.receiver, receiver));
+      if (!canWake && !needCapabilities) return ready(false);
       var wakeDeadline = 0;
       var remaining = 66;
 
       function complete(status, helperReady) {
-        if (!canSuspend || status.wake_suspend !== true) return ready(false);
+        if (!active()) return;
+        rememberCapabilities(receiver, status);
+        if (!canWake || !canSuspend || status.wake_suspend !== true) return ready(false);
         if (helperReady) return ready(true);
         wakeRequest('GET', config, ready);
       }
       function waitForReceiver() {
+        if (!active()) return;
         remaining -= 1;
         if (remaining < 0 || Date.now() >= wakeDeadline) return failed('Kodi не відповів після пробудження.');
         request('GET', '/v1/status', null, function (error, status, saved, detail, transportError) {
+          if (!active()) return;
           if (!error && status.accepting_commands !== false) return complete(status, true);
           if (error && !transportError) return failed(error, detail);
           env.setTimeout(waitForReceiver, 700);
         }, 1200, receiver);
       }
       request('GET', '/v1/status', null, function (error, status, saved, detail, transportError) {
+        if (!active()) return;
         if (!error) return complete(status, false);
+        if (!canWake) return ready(false);
         if (!transportError || typeof env.setTimeout !== 'function') return failed(error, detail);
         notify('Пробуджую приставку Kodi…');
         wakeRequest('POST', config, function (ok) {
+          if (!active()) return;
           if (!ok) return failed('Служба пробудження Kodi недоступна або відхилила ключ.');
           wakeDeadline = Date.now() + 45000;
           waitForReceiver();
@@ -378,7 +413,7 @@
       }, 1200, receiver);
     }
 
-    function showProgress(progress, expected) {
+    function showProgress(progress, expected, cancel, operation) {
       var ticket = progress.ticket;
       var doc = env.document;
       if (!doc || !doc.body || (ticket && typeof env.setTimeout !== 'function')) return null;
@@ -397,6 +432,15 @@
       message.textContent = t(progress.message);
       panel.appendChild(title);
       panel.appendChild(message);
+      if (cancel) {
+        var action = doc.createElement('button');
+        action.type = 'button';
+        action.style.cssText = 'pointer-events:auto;margin-top:.45em;background:#31415a;color:#fff;' +
+          'border:1px solid #8c9bb2;border-radius:.3em;padding:.2em .65em;font:inherit;cursor:pointer;';
+        action.textContent = '↩ ' + t('Скасувати');
+        action.onclick = cancel;
+        panel.appendChild(action);
+      }
       doc.body.appendChild(panel);
 
       var closed = false;
@@ -405,7 +449,9 @@
       function poll() {
         timer = null;
         if (closed) return;
-        cancelRequest = request('POST', '/v1/transfer', {ticket: ticket}, function (error, status) {
+        var query = {ticket: ticket};
+        if (operation) query.operation = operation;
+        cancelRequest = request('POST', '/v1/transfer', query, function (error, status) {
           cancelRequest = null;
           if (closed) return;
           var values = [];
@@ -432,28 +478,104 @@
       };
     }
 
-    function run(method, route, data, done, wait, expected, progress) {
-      if (busy) return notify('Kodi ще виконує попередній запит.');
-      busy = true;
-      var receiver = expected || pairing();
-      var stopProgress;
-      function finished(error, result, config, detail) {
-        busy = false;
-        if (stopProgress) stopProgress();
-        if (error) notify(error, null, detail);
-        else done(result, config);
-      }
-      prepareReceiver(route, receiver, function (wakeReady) {
-        stopProgress = progress && showProgress(progress, receiver);
-        if (progress && !stopProgress && !progress.ticket) notify(progress.message);
-        if (wakeReady) data.wake_ready = true;
-        request(method, route, data, finished, wait, receiver);
-      }, function (error, detail) { finished(error, null, null, detail); });
+    function closeRun(runState) {
+      if (pending !== runState) return false;
+      pending = null;
+      if (runState.stopProgress) runState.stopProgress();
+      if (runState.retryTimer) env.clearTimeout(runState.retryTimer);
+      return true;
     }
 
-    function choose(title, items, pick, previous) {
+    function cancelRun(runState, manual) {
+      if (!closeRun(runState)) return;
+      if (runState.abort) runState.abort();
+      if (!runState.sent || !runState.tagged) return;
+      var stopped = {receiver: runState.receiver, resume: null};
+      cancellation = stopped;
+      request('POST', '/v1/cancel', {operation: runState.id}, function (error, result) {
+        if (cancellation === stopped) cancellation = null;
+        if (!error && result.cancelled === false && manual && !pending) notify('Kodi ще виконує попередній запит.');
+        if (stopped.resume) stopped.resume();
+      }, 3000, runState.receiver);
+    }
+
+    function cancelOnBack(event, code) {
+      if (!pending || !canCancelRun(pending) || lampa.Controller.enabled().name !== pending.controller ||
+        !event || event.defaultPrevented || [8, 27, 461, 10009, 88].indexOf(code) < 0) return;
+      event.preventDefault();
+      cancelRun(pending, true);
+      return true;
+    }
+
+    function canCancelRun(runState) { return runState.media && (!runState.sent || runState.tagged); }
+
+    var keypad = lampa.Keypad && lampa.Keypad.listener;
+    if (keypad && typeof keypad.follow === 'function') {
+      keypad.follow('keydown', function (input) {
+        if (input && input.enabled !== false) cancelOnBack(input.event, input.code);
+      });
+    } else if (typeof env.addEventListener === 'function') {
+      env.addEventListener('keydown', function (event) {
+        if (cancelOnBack(event, event.keyCode) && event.stopImmediatePropagation) event.stopImmediatePropagation();
+      }, true);
+    }
+
+    function run(method, route, data, done, wait, expected, progress, firstOperation) {
+      var media = route === '/v1/prepare' || route === '/v1/play-file' || route === '/v1/play';
+      if (pending && (!media || !canCancelRun(pending))) return notify('Kodi ще виконує попередній запит.');
+      if (pending) cancelRun(pending);
+      var receiver = expected || pairing();
+      var runState = {media: media, receiver: receiver, id: media ? firstOperation || operationId() : '',
+        controller: lampa.Controller.enabled().name, retries: 0};
+      pending = runState;
+
+      function active() { return pending === runState; }
+      function finished(error, result, config, detail, transportError, code) {
+        if (!active()) return;
+        if (runState.tagged && code === 'cancellation_pending' && runState.retries < 2 &&
+            typeof env.setTimeout === 'function') {
+          runState.retries += 1;
+          runState.retryTimer = env.setTimeout(send, 250);
+          return;
+        }
+        if (transportError && runState.tagged) cancelRun(runState);
+        else closeRun(runState);
+        if (error) {
+          if (code !== 'operation_cancelled') notify(error, null, detail);
+        } else {
+          if (route === '/v1/status') rememberCapabilities(receiver, result);
+          done(result, config, runState.tagged ? runState.id : '');
+        }
+      }
+
+      function send() {
+        if (!active()) return;
+        runState.retryTimer = null;
+        runState.sent = true;
+        runState.abort = request(method, route, data, finished, wait, receiver);
+      }
+
+      function start() {
+        if (!active()) return;
+        prepareReceiver(route, receiver, runState.id, active, function (wakeReady) {
+          if (!active()) return;
+          runState.tagged = runState.id && capabilities && sameReceiver(capabilities.receiver, receiver) && capabilities.cancel;
+          if (runState.tagged) data.operation = runState.id;
+          if (wakeReady) data.wake_ready = true;
+          var cancel = runState.tagged && function () { cancelRun(runState, true); };
+          runState.stopProgress = progress && showProgress(progress, receiver, cancel, data.operation);
+          if (progress && !runState.stopProgress && !progress.ticket) notify(progress.message);
+          send();
+        }, function (error, detail) { finished(error, null, null, detail); });
+      }
+
+      if (cancellation && sameReceiver(cancellation.receiver, receiver)) cancellation.resume = start;
+      else start();
+    }
+
+    function choose(title, items, pick, previous, dismiss) {
       lampa.Select.show({title: title, items: items,
-        onBack: function () { lampa.Controller.toggle(previous); },
+        onBack: function () { if (dismiss) dismiss(); lampa.Controller.toggle(previous); },
         onSelect: function (item) { lampa.Controller.toggle(previous); pick(item); }});
     }
 
@@ -464,9 +586,12 @@
       var payload = torrentCommand();
       if (!payload) return;
       payload.magnet = magnet;
+      if (pending && !canCancelRun(pending)) return notify('Kodi ще виконує попередній запит.');
+      var version = ++selectionVersion;
       var previous = lampa.Controller.enabled().name;
       var activity = lampa.Activity && lampa.Activity.active();
-      run('POST', '/v1/prepare', payload, function (data, config) {
+      function dismiss() { if (version === selectionVersion) selectionVersion += 1; }
+      run('POST', '/v1/prepare', payload, function (data, config, firstOperation) {
         if (typeof data.ticket !== 'string' || !data.ticket || data.ticket.length > 256 || !Array.isArray(data.files)) {
           return notify('Приймач Kodi не надав список відеофайлів.');
         }
@@ -479,14 +604,19 @@
           return notify('Список готовий. Знову виберіть торрент для Kodi.');
         }
         function playFile(index, stockData) {
+          if (version !== selectionVersion) return;
+          var operation = firstOperation;
+          firstOperation = '';
           run('POST', '/v1/play-file', {ticket: data.ticket, index: index}, function (result) {
             notify(result.accepted === true && result.playing === true ?
               'Kodi почав відтворення. Якщо потрібно, перемкніть телевізор на HDMI приставки.' : 'Kodi прийняв відеофайл.');
-            if (!stockData && selection.onOpened) selection.onOpened();
+            var onOpened = selection.onOpened;
+            selection.onOpened = null;
+            if (onOpened) onOpened();
             if (stockData && player.listener && typeof player.listener.send === 'function') {
               player.listener.send('external', stockData);
             }
-          }, 125000, config, {ticket: data.ticket, message: 'Готуємо відео для Kodi…'});
+          }, 125000, config, {ticket: data.ticket, message: 'Готуємо відео для Kodi…'}, operation);
         }
         if (selection.file) {
           var exact = data.hash === selection.file.torrent_hash && files.some(function (file) {
@@ -497,9 +627,8 @@
         }
         if (files.length === 1) return playFile(files[0].index);
         if (stockPicker) {
-          if (setStockOpened) setStockOpened.call(torrent, selection.onOpened || null);
-          if (stockPicker.open(data.hash, selection.movie, files, playFile)) return;
           if (setStockOpened) setStockOpened.call(torrent, null);
+          if (stockPicker.open(data.hash, selection.movie, files, playFile, dismiss)) return;
         }
         var choices = files.map(function (file) {
           var item = {title: text(file.name.slice(0, 300)), fileIndex: file.index};
@@ -510,7 +639,7 @@
         });
         choose(t('Виберіть файл для Kodi'), choices, function (file) {
           playFile(file.fileIndex);
-        }, previous);
+        }, previous, dismiss);
       }, 75000, null, {message: 'TorrServer готує список файлів.'});
     }
 
@@ -539,6 +668,7 @@
         url = mediaUrl(player.getUrlQuality(data.quality, !url)) || url;
       }
       if (!url) return notify('Джерело не надало HTTP(S)-потоку, який може відкрити Kodi.');
+      if (!pending || canCancelRun(pending)) selectionVersion += 1;
       run('POST', '/v1/play', {url: url}, function () {
         notify('Kodi прийняв відеопотік.');
         if (player.listener && typeof player.listener.send === 'function') player.listener.send('external', data);
