@@ -364,6 +364,20 @@
       } catch (error) { finish(false); }
     }
 
+    function zidooLauncher(receiver) {
+      if (!lampa.Platform || typeof lampa.Platform.is !== 'function' || !lampa.Platform.is('android') ||
+          typeof env.Image !== 'function' || typeof env.setTimeout !== 'function' || !pairedKey(receiver.key)) return '';
+      var address = receiverOrigin(receiver.address);
+      var local = wakeOrigin(address);
+      return local && /^http:\/\//.test(local) ? local.replace(/:\d+$/, ':9529') : '';
+    }
+
+    function launchZidooApp(address, app) {
+      // Control Center performs the launch on GET and does not expose its response to another origin.
+      var image = new env.Image();
+      image.src = address + '/ZidooControlCenter/Apps/openApp?packageName=' + app;
+    }
+
     function sameReceiver(first, second) {
       return first && second && first.address === second.address && first.key === second.key;
     }
@@ -418,14 +432,20 @@
       var needsReceiver = canSuspend || route === '/v1/prepare' || route === '/v1/status';
       var config = wakeSettings();
       var canWake = needsReceiver && config.address && config.key;
+      var zidoo = needsReceiver && route !== '/v1/status' && !canWake && zidooLauncher(receiver);
       var needCapabilities = operation && (!capabilities || !sameReceiver(capabilities.receiver, receiver));
-      if (!canWake && !needCapabilities) return ready(false);
+      if (!canWake && !zidoo && !needCapabilities) return ready(false);
       var wakeDeadline = 0;
       var remaining = 66;
+      var zidooStarted = false;
 
       function complete(status, helperReady) {
         if (!active()) return;
         rememberCapabilities(receiver, status);
+        if (zidooStarted && route === '/v1/prepare' &&
+            ['ru.twicker.lampa', 'top.rootu.lampa'].indexOf(status.android_lampa) !== -1) {
+          launchZidooApp(zidoo, status.android_lampa);
+        }
         if (!canWake || !canSuspend || status.wake_suspend !== true) return ready(false);
         if (helperReady) return ready(true);
         wakeRequest('GET', config, ready);
@@ -444,7 +464,14 @@
       request('GET', '/v1/status', null, function (error, status, saved, detail, transportError) {
         if (!active()) return;
         if (!error) return complete(status, false);
-        if (!canWake) return ready(false);
+        if (zidoo && transportError) {
+          zidooStarted = true;
+          wakeDeadline = Date.now() + 15000;
+          notify('Готуємо відео для Kodi…');
+          launchZidooApp(zidoo, 'org.xbmc.kodi');
+          return env.setTimeout(waitForReceiver, 700);
+        }
+        if (!canWake) return zidoo ? failed(error, detail) : ready(false);
         if (!transportError || typeof env.setTimeout !== 'function') return failed(error, detail);
         notify('Пробуджую приставку Kodi…');
         wakeRequest('POST', config, function (ok) {
