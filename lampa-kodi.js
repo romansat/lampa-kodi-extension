@@ -463,6 +463,7 @@
       function complete(status, helperReady) {
         if (!active()) return;
         rememberCapabilities(receiver, status);
+        if (zidooStarted && status.android_foreground === true) return ready(false, true);
         if (!canWake || !canSuspend || status.wake_suspend !== true) return ready(false);
         if (helperReady) return ready(true);
         wakeRequest('GET', config, ready);
@@ -674,12 +675,13 @@
       }, true);
     }
 
-    function run(method, route, data, done, wait, expected, progress, firstOperation, androidPicker) {
+    function run(method, route, data, done, wait, expected, progress, options) {
+      options = options || {};
       var media = route === '/v1/prepare' || route === '/v1/play-file' || route === '/v1/play';
       if (pending && (!media || !canCancelRun(pending))) return notify('Kodi ще виконує попередній запит.');
       if (pending) cancelRun(pending);
       var receiver = expected || pairing();
-      var runState = {media: media, receiver: receiver, id: media ? firstOperation || operationId() : '',
+      var runState = {media: media, receiver: receiver, id: media ? options.operation || operationId() : '',
         controller: lampa.Controller.enabled().name, retries: 0};
       pending = runState;
 
@@ -701,7 +703,7 @@
           if (route === '/v1/prepare' && !data.server && capabilities && sameReceiver(capabilities.receiver, receiver)) {
             capabilities.torrserverDownload = false;
           }
-          done(result, config, runState.tagged ? runState.id : '');
+          done(result, config, runState.tagged ? runState.id : '', runState.androidForeground);
         }
       }
 
@@ -716,17 +718,21 @@
 
       function start() {
         if (!active()) return;
-        prepareReceiver(route, receiver, runState.id, active, function (wakeReady) {
+        prepareReceiver(route, receiver, runState.id, active, function (wakeReady, launchedAndroid) {
           if (!active()) return;
           runState.tagged = runState.id && capabilities && sameReceiver(capabilities.receiver, receiver) && capabilities.cancel;
           if (runState.tagged) data.operation = runState.id;
           if (wakeReady) data.wake_ready = true;
+          runState.androidForeground = launchedAndroid === true || options.androidForeground === true;
+          if (runState.androidForeground && (route === '/v1/play' || route === '/v1/play-file')) {
+            data.android_foreground = true;
+          }
           var cancel = runState.tagged && function () { cancelRun(runState, true); };
           runState.stopProgress = progress && showProgress(progress, receiver, cancel, data.operation);
           if (progress && !runState.stopProgress && !progress.ticket) notify(progress.message);
           send();
         }, function (error, detail) { finished(error, null, null, detail); },
-        androidPicker && function () {
+        options.androidPicker && function () {
           var base = data.server || zidooLauncher(receiver).replace(/:9529$/, ':8090');
           runState.stopProgress = showProgress(progress, receiver, function () { cancelRun(runState, true); });
           if (!runState.stopProgress) notify(progress.message);
@@ -758,7 +764,7 @@
       var previous = lampa.Controller.enabled().name;
       var activity = lampa.Activity && lampa.Activity.active();
       function dismiss() { if (version === selectionVersion) selectionVersion += 1; }
-      run('POST', '/v1/prepare', payload, function (data, config, firstOperation) {
+      run('POST', '/v1/prepare', payload, function (data, config, firstOperation, androidForeground) {
         var local = data.fromAndroidTorrServer === true;
         if ((!local && (typeof data.ticket !== 'string' || !data.ticket || data.ticket.length > 256)) ||
             !Array.isArray(data.files)) {
@@ -792,7 +798,8 @@
             if (stockData && player.listener && typeof player.listener.send === 'function') {
               player.listener.send('external', stockData);
             }
-          }, 125000, config, {ticket: data.ticket, message: 'Готуємо відео для Kodi…'}, operation);
+          }, 125000, config, {ticket: data.ticket, message: 'Готуємо відео для Kodi…'},
+          {operation: operation, androidForeground: androidForeground});
         }
         if (selection.file) {
           var exact = data.hash === selection.file.torrent_hash && files.some(function (file) {
@@ -816,7 +823,7 @@
         choose(t('Виберіть файл для Kodi'), choices, function (file) {
           playFile(file.fileIndex);
         }, previous, dismiss);
-      }, 75000, selection.receiver || null, {message: 'TorrServer готує список файлів.'}, null, !selection.file);
+      }, 75000, selection.receiver || null, {message: 'TorrServer готує список файлів.'}, {androidPicker: !selection.file});
     }
 
     function usingKodi() { return lampa.Storage.get(targetKey, 'lampa') === 'kodi'; }
