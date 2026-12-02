@@ -458,6 +458,8 @@
           if (!active()) return;
           if (!error && status.accepting_commands !== false) return complete(status, true);
           if (error && !transportError) return failed(error, detail);
+          // Android Lampa pauses its timers in the background. A failed HTTP request still calls back.
+          if (zidooStarted && transportError) return waitForReceiver();
           env.setTimeout(waitForReceiver, 700);
         }, 1200, receiver);
       }
@@ -467,9 +469,10 @@
         if (zidoo && transportError) {
           zidooStarted = true;
           wakeDeadline = Date.now() + 15000;
+          remaining = 1024;
           notify('Готуємо відео для Kodi…');
           launchZidooApp(zidoo, 'org.xbmc.kodi');
-          return env.setTimeout(waitForReceiver, 700);
+          return waitForReceiver();
         }
         if (!canWake) return zidoo ? failed(error, detail) : ready(false);
         if (!transportError || typeof env.setTimeout !== 'function') return failed(error, detail);
