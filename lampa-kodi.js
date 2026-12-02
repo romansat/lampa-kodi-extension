@@ -200,6 +200,27 @@
     return hasHash ? 'magnet:?' + value.slice(8) : '';
   }
 
+  function torrentHash(magnet) {
+    var hash = '';
+    var valid = magnet.slice(8).split('&').every(function (part) {
+      var value;
+      try { value = decodeURIComponent(part); } catch (error) { return true; }
+      if (value.indexOf('xt=urn:btih:') !== 0) return true;
+      value = value.slice(12).toLowerCase();
+      if (/^[a-z2-7]{32}$/.test(value)) {
+        var alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+        var bits = value.split('').map(function (letter) {
+          return ('00000' + alphabet.indexOf(letter).toString(2)).slice(-5);
+        }).join('');
+        value = bits.match(/.{4}/g).map(function (nibble) { return parseInt(nibble, 2).toString(16); }).join('');
+      }
+      if (!/^[a-f0-9]{40}$/.test(value) || (hash && hash !== value)) return false;
+      hash = value;
+      return true;
+    });
+    return valid ? hash : '';
+  }
+
   function transferNumber(value, whole) {
     return typeof value === 'number' && value >= 0 && value <= 9007199254740991 && (!whole || value % 1 === 0);
   }
@@ -427,7 +448,7 @@
       } catch (error) { return ''; }
     }
 
-    function prepareReceiver(route, receiver, operation, active, ready, failed) {
+    function prepareReceiver(route, receiver, operation, active, ready, failed, androidPicker) {
       var canSuspend = route === '/v1/play' || route === '/v1/play-file';
       var needsReceiver = canSuspend || route === '/v1/prepare' || route === '/v1/status';
       var config = wakeSettings();
@@ -442,10 +463,6 @@
       function complete(status, helperReady) {
         if (!active()) return;
         rememberCapabilities(receiver, status);
-        if (zidooStarted && route === '/v1/prepare' &&
-            ['ru.twicker.lampa', 'top.rootu.lampa'].indexOf(status.android_lampa) !== -1) {
-          launchZidooApp(zidoo, status.android_lampa);
-        }
         if (!canWake || !canSuspend || status.wake_suspend !== true) return ready(false);
         if (helperReady) return ready(true);
         wakeRequest('GET', config, ready);
@@ -467,6 +484,7 @@
         if (!active()) return;
         if (!error) return complete(status, false);
         if (zidoo && transportError) {
+          if (androidPicker) return androidPicker();
           zidooStarted = true;
           wakeDeadline = Date.now() + 15000;
           remaining = 1024;
@@ -484,6 +502,69 @@
           waitForReceiver();
         });
       }, 1200, receiver);
+    }
+
+    function loadAndroidFiles(base, magnet, done) {
+      var hash = torrentHash(magnet);
+      if (!hash) { done('Потрібне magnet-посилання з ідентифікатором BitTorrent.'); return; }
+      var deadline = Date.now() + 60000;
+      var added = false;
+      var stopped = false;
+      var xhr = null;
+      var timer = null;
+      var fetchError = 'Не вдалося отримати відповідь від TorrServer.';
+      var missingFiles = 'TorrServer не знайшов відеофайлів у цьому торренті.';
+      var video = /\.(?:3gp|asf|avi|flv|m2ts|m4v|mkv|mov|mp4|mpeg|mpg|mts|rm|rmvb|ts|vob|webm|wmv)$/i;
+
+      function receive() {
+        if (stopped) return;
+        if (xhr.status === 404 && !added) return addTorrent();
+        var info;
+        try { if (xhr.status === 200 && xhr.responseText.length <= 2 * 1024 * 1024) info = JSON.parse(xhr.responseText); }
+        catch (error) { /* Handled below. */ }
+        if (!info || typeof info.hash !== 'string' || info.hash.toLowerCase() !== hash) return done(fetchError);
+        if (Array.isArray(info.file_stats) && info.file_stats.length) {
+          var indexes = Object.create(null);
+          var files = [];
+          info.file_stats.forEach(function (file) {
+            if (!file || !Number.isInteger(file.id) || file.id <= 0 || file.id > 2147483647 || indexes[file.id] ||
+                typeof file.path !== 'string' || file.path.length > 4096 || /[\x00-\x1f\x7f]/.test(file.path) ||
+                !video.test(file.path)) return;
+            indexes[file.id] = true;
+            var path = file.path.replace(/\\/g, '/');
+            var prefix = /^\/\/[^/]/.test(path) ? '//' : path.charAt(0) === '/' ? '/' : '';
+            var name = prefix + path.split('/').filter(function (part) { return part && part !== '.'; }).join('/');
+            files.push({index: file.id, name: name, size: file.length});
+          });
+          return files.length ? done('', {fromAndroidTorrServer: true, hash: hash, files: files}) : done(missingFiles);
+        }
+        if (!added && (info.stat === 4 || info.stat === 5)) return addTorrent();
+        if (Date.now() >= deadline) return done('TorrServer не отримав список файлів. Перевірте, чи є активні сіди.');
+        timer = env.setTimeout(getTorrent, 500);
+      }
+
+      function send(body) {
+        if (stopped) return;
+        if (Date.now() >= deadline) return done('TorrServer не отримав список файлів. Перевірте, чи є активні сіди.');
+        xhr = new env.XMLHttpRequest();
+        try {
+          xhr.open('POST', base + '/torrents', true);
+          xhr.timeout = 4500;
+          xhr.setRequestHeader('Content-Type', 'application/json');
+          xhr.onload = receive;
+        xhr.onerror = xhr.ontimeout = xhr.onabort = function () { if (!stopped) done(fetchError); };
+          xhr.send(JSON.stringify(body));
+        } catch (error) { if (!stopped) done(fetchError); }
+      }
+
+      function getTorrent() { send({action: 'get', hash: hash}); }
+      function addTorrent() { added = true; send({action: 'add', link: magnet, save_to_db: false}); }
+      getTorrent();
+      return function () {
+        stopped = true;
+        if (timer !== null) env.clearTimeout(timer);
+        if (xhr) xhr.abort();
+      };
     }
 
     function showProgress(progress, expected, cancel, operation) {
@@ -593,7 +674,7 @@
       }, true);
     }
 
-    function run(method, route, data, done, wait, expected, progress, firstOperation) {
+    function run(method, route, data, done, wait, expected, progress, firstOperation, androidPicker) {
       var media = route === '/v1/prepare' || route === '/v1/play-file' || route === '/v1/play';
       if (pending && (!media || !canCancelRun(pending))) return notify('Kodi ще виконує попередній запит.');
       if (pending) cancelRun(pending);
@@ -644,7 +725,15 @@
           runState.stopProgress = progress && showProgress(progress, receiver, cancel, data.operation);
           if (progress && !runState.stopProgress && !progress.ticket) notify(progress.message);
           send();
-        }, function (error, detail) { finished(error, null, null, detail); });
+        }, function (error, detail) { finished(error, null, null, detail); },
+        androidPicker && function () {
+          var base = data.server || zidooLauncher(receiver).replace(/:9529$/, ':8090');
+          runState.stopProgress = showProgress(progress, receiver, function () { cancelRun(runState, true); });
+          if (!runState.stopProgress) notify(progress.message);
+          runState.abort = loadAndroidFiles(base, data.magnet, function (error, files) {
+            finished(error, files, receiver);
+          });
+        });
       }
 
       if (cancellation && sameReceiver(cancellation.receiver, receiver)) cancellation.resume = start;
@@ -661,7 +750,7 @@
       selection = selection || {};
       magnet = magnetUri(magnet);
       if (!magnet) return notify('Потрібне magnet-посилання з ідентифікатором BitTorrent.');
-      var payload = torrentCommand();
+      var payload = selection.receiver ? (selection.server ? {server: selection.server} : {}) : torrentCommand();
       if (!payload) return;
       payload.magnet = magnet;
       if (pending && !canCancelRun(pending)) return notify('Kodi ще виконує попередній запит.');
@@ -670,7 +759,9 @@
       var activity = lampa.Activity && lampa.Activity.active();
       function dismiss() { if (version === selectionVersion) selectionVersion += 1; }
       run('POST', '/v1/prepare', payload, function (data, config, firstOperation) {
-        if (typeof data.ticket !== 'string' || !data.ticket || data.ticket.length > 256 || !Array.isArray(data.files)) {
+        var local = data.fromAndroidTorrServer === true;
+        if ((!local && (typeof data.ticket !== 'string' || !data.ticket || data.ticket.length > 256)) ||
+            !Array.isArray(data.files)) {
           return notify('Приймач Kodi не надав список відеофайлів.');
         }
         var files = data.files.filter(function (file) {
@@ -683,6 +774,13 @@
         }
         function playFile(index, stockData) {
           if (version !== selectionVersion) return;
+          if (local) {
+            var file = files.find(function (entry) { return entry.index === index; });
+            if (file) prepare(magnet, {movie: selection.movie, onOpened: selection.onOpened, stockData: stockData,
+              receiver: config, server: payload.server,
+              file: {id: file.index, path: file.name, torrent_hash: data.hash}});
+            return;
+          }
           var operation = firstOperation;
           firstOperation = '';
           run('POST', '/v1/play-file', {ticket: data.ticket, index: index}, function (result) {
@@ -700,10 +798,10 @@
           var exact = data.hash === selection.file.torrent_hash && files.some(function (file) {
             return file.index === selection.file.id && file.name === selection.file.path;
           });
-          if (exact) return playFile(selection.file.id);
+          if (exact) return playFile(selection.file.id, selection.stockData);
           return notify('Приймач Kodi не надав список відеофайлів.');
         }
-        if (files.length === 1) return playFile(files[0].index);
+        if (files.length === 1 && !local) return playFile(files[0].index);
         if (stockPicker) {
           if (setStockOpened) setStockOpened.call(torrent, null);
           if (stockPicker.open(data.hash, selection.movie, files, playFile, dismiss)) return;
@@ -718,7 +816,7 @@
         choose(t('Виберіть файл для Kodi'), choices, function (file) {
           playFile(file.fileIndex);
         }, previous, dismiss);
-      }, 75000, null, {message: 'TorrServer готує список файлів.'});
+      }, 75000, selection.receiver || null, {message: 'TorrServer готує список файлів.'}, null, !selection.file);
     }
 
     function usingKodi() { return lampa.Storage.get(targetKey, 'lampa') === 'kodi'; }
