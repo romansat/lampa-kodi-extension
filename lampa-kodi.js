@@ -166,14 +166,18 @@
     }
 
     function streamHints(session, files, hash, meta) {
-      session.hints = [];
-      if (files.length !== 1 || files[0].index !== 1 || !meta || typeof meta.magnet !== 'string') return;
+      if (session.probeStarted || files.length !== 1 || files[0].index < 1 ||
+          !meta || typeof meta.magnet !== 'string' || !/^magnet:\?/i.test(meta.magnet)) return;
+      var id = files[0].index;
       var topics = meta.magnet.slice(8).split('&').map(function (q) {
         try { return decodeURIComponent(q).toLowerCase(); } catch (_) { return ''; }
       }).filter(function (q) { return q.slice(0,3) === 'xt='; });
       if (topics.length !== 1 || topics[0] !== 'xt=urn:btih:' + hash.toLowerCase()) return;
-      session.hints = safeStreams(meta.ffprobe);
-      if (session.hints.length || !env.plugin_ts_tracks_probe_ready || !meta.server ||
+      // Release-level tags may describe the first file only. A non-first
+      // selection needs its own exact, confirmed /ffp/<hash>/<index>.
+      if (id === 1) session.hints = safeStreams(meta.ffprobe);
+      if (session.hints.length) { session.probeStarted = true; return; }
+      if (env.plugin_ts_tracks_probe_ready !== true || !meta.server ||
           typeof env.fetch !== 'function' || typeof env.setTimeout !== 'function') return;
       // Only the same explicitly selected LAN server as an existing TS
       // Tracks Probe. Never guess the receiver's loopback, send credentials,
@@ -190,12 +194,17 @@
       if (oct.join('.') !== parts[1] || oct.some(function (n) { return n > 255; }) ||
           !(oct[0] === 10 || (oct[0] === 172 && oct[1] >= 16 && oct[1] <= 31) ||
             (oct[0] === 192 && oct[1] === 168))) return;
-      var url = address + '/ffp/' + hash + '/1';
+      session.probeStarted = true;
+      var url = address + '/ffp/' + hash + '/' + id, reader, limit = 262144;
       var timer, done = false, controller = typeof env.AbortController === 'function' ? new env.AbortController() : null;
       function end() {
         if (done) return;
         done = true;
         env.clearTimeout(timer);
+        if (reader) {
+          try { reader.cancel().catch(function () {}); } catch (_) {}
+          reader = null;
+        }
         if (controller) controller.abort();
       }
       session.wrappers.push(end);
@@ -204,25 +213,82 @@
       if (controller) opts.signal = controller.signal;
       env.fetch(url,opts).then(function (res) {
         if (done || active !== session || !res.ok || res.redirected || res.url !== url) return;
-        var length = Number(res.headers.get('content-length') || '');
-        if (!(length > 0 && length <= 262144)) return;
-        return res.text();
+        var length = res.headers.get('content-length');
+        if (length !== null && (!/^[1-9]\d{0,5}$/.test(length) || +length > limit)) return;
+        if (!res.body || typeof res.body.getReader !== 'function' || typeof env.TextDecoder !== 'function')
+          return length === null ? undefined : res.text();
+        // Bound chunked responses as well. Do not accept a partial document.
+        var decoder = new env.TextDecoder('utf-8'), count = 0, chunks = 0, value = '';
+        reader = res.body.getReader();
+        function readNext() {
+          return reader.read().then(function (part) {
+            if (done || active !== session) return;
+            if (part.done) { reader = null; return value + decoder.decode(); }
+            if (++chunks > 512 || !part.value || (count += part.value.byteLength) > limit) return;
+            value += decoder.decode(part.value,{stream:true});
+            return readNext();
+          });
+        }
+        return readNext();
       }).then(function (text) {
-        if (!done && active === session && text && text.length <= 262144) {
+        if (!done && active === session && text && text.length <= limit) {
           var data = JSON.parse(text);
           var info = data && data.response && data.response.metadata || data;
           session.hints = safeStreams(info && info.streams);
+          showProbeSummary(session);
         }
         end();
       }).catch(end);
     }
 
+    function showProbeSummary(session) {
+      // When two probes share the list, supply one summary rather than
+      // two duplicate blocks. Also handle evidence arriving after rendering.
+      var dest = session.summary;
+      if (!dest || active !== session || !session.hints.length || !session.indexes[dest.id]) return;
+      var anchor = dest.anchor, doc = anchor && anchor.ownerDocument;
+      if (!doc || anchor.parentNode !== dest.parent || !dest.parent ||
+          !dest.parent.classList || !dest.parent.classList.contains('torrent-files')) return;
+      var parts = [];
+      session.hints.forEach(function (s) {
+        var lang = s.tags && s.tags.language || '';
+        var label = s.codec_name.toUpperCase(), title;
+        if (s.codec_type === 'video') title = [label, s.width && s.height ? s.width + '×' + s.height : ''];
+        else if (s.codec_type === 'audio') title = [lang.toUpperCase(), label, s.channel_layout,
+          s.bit_rate ? Math.round(s.bit_rate / 1000) + ' kb/s' : ''];
+        else title = [lang.toUpperCase(),label];
+        var text = title.filter(Boolean).join(' ');
+        if (text) parts.push((s.codec_type === 'subtitle' ? 'SUB ' : s.codec_type === 'audio' ? 'AUDIO ' : '') + text);
+      });
+      if (!parts.length) return;
+      var node = doc.createElement('div');
+      node.className = 'lampa-kodi-streams';
+      node.dir = 'ltr';
+      node.style.cssText = 'margin-top:1em;line-height:1.5;white-space:normal;overflow-wrap:break-word';
+      node.textContent = parts.join('  ·  ');
+      dest.parent.insertBefore(node,anchor.nextSibling);
+      session.summary = null;
+      session.ownSummary = node;
+    }
+
     function adaptProbe(listener, session, files, hash, meta) {
-      if (!(env.plugin_tracks_ready === true || env.plugin_ts_tracks_probe_ready === true) ||
-          typeof listener.send !== 'function') return;
-      try { streamHints(session,files,hash,meta); } catch (_) { session.hints = []; }
-      var duringRender = [];
-      session.wrappers.push(function () { restore(duringRender); });
+      if (typeof listener.send !== 'function') return;
+      session.hints = [];
+      function prepare() {
+        if (env && (env.plugin_ts_tracks_probe_ready || env.plugin_tracks_ready)) {
+          try { streamHints(session,files,hash,meta); } catch (_) { session.hints = []; }
+        }
+      }
+      function discardSummary() {
+        var own = session.ownSummary;
+        if (own && own.parentNode) own.parentNode.removeChild(own);
+        session.ownSummary = session.summary = null;
+      }
+      prepare();
+      session.wrappers.push(discardSummary);
+      // The file list is asynchronous. A probe can register after open()
+      // and a refresh can render the same list again. Keep the guard until
+      // list_close, and pass all non-receiver events through unchanged.
       wrap(listener,'send',function (original) {
         return function (topic, ev) {
           var r = ev && ev.element;
@@ -230,15 +296,25 @@
               !r || r.torrent_hash !== session.key || !session.indexes[r.id] ||
               r.url !== marker + session.key + '/' + r.id || !Array.isArray(ev.items) ||
               ev.items.indexOf(r) < 0) return original.apply(this,arguments);
-          // Clock and onenter still use the original, exact identity.
           onRender(ev);
-          var row = Object.assign({},r,{url:'',torrent_hash:'',ffprobe:session.hints || []});
+          discardSummary();
+          prepare();
+          var both = env && env.plugin_tracks_ready && env.plugin_ts_tracks_probe_ready;
+          var hints = !both && session.hints.length ? session.hints : [];
+          var anchor = ev.item && (ev.item[0] || ev.item);
+          if (files.length === 1 && anchor && !hints.length && (both || session.probeStarted)) {
+            session.summary = {anchor:anchor, parent:anchor.parentNode, id:r.id};
+          }
+          // An empty array is the explicit completed/no-metadata response
+          // understood by both probes. Never submit a private ticket URI.
+          var row = Object.assign({},r,{url:'',torrent_hash:'',ffprobe:hints});
           var args = Array.prototype.slice.call(arguments);
           args[1] = Object.assign({},ev,{element:row,items:ev.items.map(function(x){return x === r ? row : x;})});
-          try { return original.apply(this,args); }
-          finally { if (ev.items[ev.items.length - 1] === r) restore(duringRender); }
+          var result = original.apply(this,args);
+          try { showProbeSummary(session); } catch (_) {}
+          return result;
         };
-      },duringRender);
+      },session.wrappers);
     }
 
 
