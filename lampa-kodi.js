@@ -717,7 +717,191 @@
         /^[a-zA-Z0-9_-]{1,128}$/.test(String(v.hash)) && String(v.hash)!=='0' &&
         /^lampa-kodi-file:\/\/lampa-kodi-\d+\/\d+$/.test(item.url||'') ? v : null;
     }
+    // Native row selected at launch, paired receiver clock. No links, paths,
+    // pairing keys, server tokens, or torrent identifiers in this marker.
+    function createPlaybackProgress() {
+      var current = null, timer = null, storageKey = section + '_progress_session_v2';
+      var validHash = /^[a-zA-Z0-9_-]{1,128}$/, validId = /^[a-f0-9]{32}$/;
+      var lifetime = 12 * 3600000;
+      function finite(n) { return typeof n === 'number' && isFinite(n); }
+      function timelineInfo(view) {
+        if (!view || typeof view.handler !== 'function' ||
+            (typeof view.hash !== 'string' && !finite(view.hash)) ||
+            !validHash.test(String(view.hash)) || String(view.hash) === '0') return null;
+        var info = {hash: view.hash, meta: {}};
+        if (typeof view.card === 'string' && validHash.test(view.card)) {
+          info.meta.card = view.card;
+          if (finite(view.season) && view.season >= 0 && view.season % 1 === 0 &&
+              finite(view.episode) && view.episode >= 1 && view.episode % 1 === 0) {
+            info.meta.season = view.season;
+            info.meta.episode = view.episode;
+          }
+        }
+        return info;
+      }
+      function marker() {
+        try { return JSON.parse(env.localStorage.getItem(storageKey)) || {}; } catch (_) { return {}; }
+      }
+      function writeSession(s) {
+        if (!s.id) return;
+        try {
+          env.localStorage.setItem(storageKey, JSON.stringify({
+            id:s.id, info:s.info, slot:s.slot, scope:s.scope, target:s.target,
+            started:s.started, stamp:s.stamp, seq:s.seq
+          }));
+        } catch (_) {}
+      }
+      function forget(id) {
+        if (id && marker().id === id) {
+          try { env.localStorage.removeItem(storageKey); } catch (_) {}
+        }
+      }
+      function clear(s) {
+        if (s && current !== s) return;
+        if (timer !== null) env.clearTimeout(timer);
+        timer = null;
+        if (current) forget(current.id);
+        current = null;
+      }
+      function allowed(s) {
+        try {
+          var now = Date.now();
+          return current === s && usingKodi() && stillCurrent(s.receiver,s.slot,s.scope) &&
+            s.target === hashClock(receiverOrigin(s.receiver.address)) &&
+            s.started <= now && now - s.started < lifetime && stamp(s.info.hash) === s.stamp &&
+            (!s.stored || marker().id === s.id);
+        } catch (_) { return false; }
+      }
+      function schedule(s, delay) {
+        if (current !== s) return;
+        if (timer !== null) env.clearTimeout(timer);
+        timer = env.setTimeout(function () { timer = null; poll(s); }, delay);
+      }
+      function apply(s, sample) {
+        if (!Number.isSafeInteger(sample.sequence) || sample.sequence <= s.seq ||
+            !finite(sample.position) || !finite(sample.duration) || sample.duration < 1 ||
+            sample.duration > 604800 || sample.position <= 0 || sample.position > sample.duration) return;
+        var view = s.view || lampa.Timeline.view(s.info.hash, s.info.meta);
+        if (!view || typeof view.handler !== 'function' || String(view.hash) !== String(s.info.hash)) return;
+        var position = sample.position;
+        var percent = Math.min(100, Math.max(0, Math.round(position * 100 / sample.duration)));
+        view.handler(percent, position, sample.duration);
+        s.seq = sample.sequence;
+        s.stamp = stamp(s.info.hash);
+        writeSession(s);
+      }
+      function visible() { return !env.document || !env.document.hidden; }
+      function poll(s) {
+        if (!allowed(s)) return clear(s);
+        if (!visible() || s.inflight) return;
+        var serial = ++s.serial;
+        s.inflight = true;
+        request('POST','/v1/progress',s.id ? {progress_id:s.id} : {token:s.token},function(error,result,config,detail,transport) {
+          if (current !== s || serial !== s.serial) return;
+          s.inflight = false;
+          if (!allowed(s)) return clear(s);
+          if (!visible()) return;
+          if (error || !result) {
+            if (!transport) return clear(s);
+            s.errors = Math.min((s.errors || 0) + 1, 5);
+            return schedule(s, Math.min(60000, 1250 * Math.pow(2,s.errors)));
+          }
+          s.errors = 0;
+          if (result.state === 'unknown' && !s.seq && Date.now() - s.started < 130000)
+            return schedule(s, 2500);
+          if (['pending','playing','stopped','ended'].indexOf(result.state) < 0) return clear(s);
+          if (result.state !== 'pending') {
+            try { apply(s,result); } catch (_) { return schedule(s,5000); }
+          }
+          if (result.state === 'stopped' || result.state === 'ended') return clear(s);
+          schedule(s, s.seq ? 4000 : 1000);
+        },5000,s.receiver);
+      }
+      function refresh() {
+        var s = current;
+        if (!s || !visible()) return;
+        // Ignore the older XHR even when its completion is delivered after resume.
+        s.serial++; s.inflight = false;
+        schedule(s, 50);
+      }
+      function restore() {
+        if (current) return;
+        var p = marker();
+        if (!p.id) return;
+        try {
+          if (!validId.test(p.id) || typeof p.id !== 'string' || !p.info || !p.info.meta ||
+              !Number.isSafeInteger(p.seq) || p.seq < 0 || !finite(p.started) ||
+              typeof p.slot !== 'string' || !p.scope || p.scope !== rowScope() ||
+              !lampa.Timeline || typeof lampa.Timeline.view !== 'function') return forget(p.id);
+          var info = timelineInfo({hash:p.info.hash, handler:function(){}, card:p.info.meta.card,
+            season:p.info.meta.season, episode:p.info.meta.episode});
+          if (!info) return forget(p.id);
+          var known = pairing();
+          var receivers = [{address:receiverOrigin(known.address),key:pairedKey(known.key)}].concat(pcProfiles());
+          var matching = receivers.filter(function (cfg) {
+            return cfg.address && cfg.key && hashClock(cfg.address) === p.target &&
+              stillCurrent(cfg,p.slot,p.scope);
+          });
+          if (matching.length !== 1) return forget(p.id);
+          current = {id:p.id, info:info, scope:p.scope, slot:p.slot, target:p.target, receiver:matching[0],
+            stamp:p.stamp, started:p.started, stored:true, seq:p.seq, serial:0, inflight:false};
+          poll(current);
+        } catch (_) { forget(p.id); clear(); }
+      }
+      function supported(config, data) {
+        return data && data.progress_v1 === true && data.progress_recover_v1 === true &&
+          config && !config.slot && !sameReceiver(config, winProfile()) &&
+          !!receiverOrigin(config.address) && !!pairedKey(config.key);
+      }
+      function begin(config, item, data, file, payload) {
+        var slot = targetSlot(), scope = rowScope(), view = nativeView(item), info = timelineInfo(view);
+        if (!info || !file || !Number.isInteger(file.index) || file.index < 0 || file.index > 2147483647 ||
+            (item.id !== undefined && item.id !== file.index) || !/^[a-f0-9]{40}$/i.test(data.hash || '') ||
+            typeof file.name !== 'string' || !file.name || !stillCurrent(config,slot,scope)) return;
+        var id = '';
+        try {
+          var bytes = env.crypto.getRandomValues(new Uint8Array(16));
+          id = Array.prototype.map.call(bytes, function(b) { return ('0'+b.toString(16)).slice(-2); }).join('');
+        } catch (_) {}
+        var s = {id:id, info:info, slot:slot, scope:scope, receiver:config, view:view,
+          target:hashClock(receiverOrigin(config.address)), stamp:stamp(info.hash),
+          started:Date.now(), seq:0, serial:0, inflight:false, stored:false};
+        stopRow();
+        forgetStop(stopMarker().id);
+        current = s;
+        if (id) {
+          payload.progress_id = id;
+          // Persist BEFORE dispatch. A CEC handoff can close the app before onload.
+          writeSession(s);
+          s.stored = marker().id === id;
+        }
+        return {
+          confirm:function (r) {
+            if (current !== s) return;
+            if (!r || r.accepted !== true || r.playing !== true || typeof r.progress_token !== 'string' ||
+                !validId.test(r.progress_token)) return clear(s);
+            s.token = r.progress_token;
+            poll(s);
+          },
+          dispose:function (lost) {
+            if (lost === true && s.id && current === s) return schedule(s,250);
+            clear(s);
+          }
+        };
+      }
+      if (env.addEventListener) {
+        env.addEventListener('focus',refresh);
+        env.addEventListener('pageshow',refresh);
+        env.addEventListener('webOSRelaunch',refresh);
+      }
+      if (env.document && env.document.addEventListener)
+        env.document.addEventListener('visibilitychange',refresh);
+      return {begin:begin, clear:clear, restore:restore, supported:supported};
+    }
+    var playbackProgress = createPlaybackProgress();
+
     function stopRow(){
+      playbackProgress.clear();
       if(rowObserver){rowObserver.dispose();rowObserver=null;}
     }
     function rowWatch(config,item,info,file,external){
@@ -1211,10 +1395,10 @@
       busy = true;
       var receiver = expected || pairing();
       var stopProgress;
-      function finished(error, result, config, detail) {
+      function finished(error, result, config, detail, transport) {
         busy = false;
         if (stopProgress) stopProgress();
-        if (error && progress && progress.observer)progress.observer.dispose();
+        if (error && progress && progress.observer)progress.observer.dispose(transport);
         if (error) notify(error, null, detail);
         else done(result, config);
       }
@@ -1253,52 +1437,70 @@
         if (lampa.Controller.enabled().name !== previous || (lampa.Activity && lampa.Activity.active() !== activity)) {
           return notify('Список готовий. Знову виберіть торрент для Kodi.');
         }
-        if(keepNativeProbe(config))request('GET','/v1/status',null,function(){},1500,config);
-        function playFile(index, stockData) {
-          var picked=files.filter(function(file){return file.index===index;}), observer=null;
-          if (stockData && picked.length===1 && !busy) {
-            try { observer=rowWatch(config,stockData,data,picked[0],payload.server); } catch (_) {}
-          }
-          run('POST', '/v1/play-file', {ticket: data.ticket, index: index}, function (result) {
-            if(observer)observer.confirm(result);
-            else if(result && result.accepted===true)stopRow();
-            if(localSlot(config)) {
-              if(result.accepted === true && result.playing === true)show(config.slot==='fel'?'Kodi FEL Test · webOS':'Kodi · LG webOS');
-              else notify('Kodi прийняв відеофайл.');
-            } else notify(result.accepted === true && result.playing === true ?
-              'Kodi почав відтворення. Якщо потрібно, перемкніть телевізор на HDMI приставки.' : 'Kodi прийняв відеофайл.');
-            if (!stockData && selection.onOpened) selection.onOpened();
-            if (stockData && player.listener && typeof player.listener.send === 'function') {
-              player.listener.send('external', stockData);
+        var receiverClock = playbackProgress.supported(config,data);
+        // A cached movie may lose its query in Kodi's public item labels.
+        // Resolve the legacy identity probe before the row can be selected.
+        if (!receiverClock && keepNativeProbe(config)) {
+          var epoch = generation, routeSlot = targetSlot(), scope = rowScope();
+          return request('GET','/v1/status',null,function(){
+            if (epoch === generation && !busy && stillCurrent(config,routeSlot,scope) &&
+                lampa.Controller.enabled().name === previous && (!lampa.Activity || lampa.Activity.active() === activity))
+              openFiles();
+          },1500,config);
+        }
+        openFiles();
+
+        function openFiles() {
+          function playFile(index, stockData) {
+            var picked=files.filter(function(file){return file.index===index;}), observer=null;
+            var command={ticket:data.ticket,index:index};
+            if (stockData && picked.length===1 && !busy) {
+              try {
+                observer=receiverClock ? playbackProgress.begin(config,stockData,data,picked[0],command) :
+                  rowWatch(config,stockData,data,picked[0],payload.server);
+              } catch (_) {}
             }
-          }, 125000, config, {ticket: data.ticket, observer:observer, message: 'Готуємо відео для Kodi…'},
-            {input: stockData || selection.input || selection.file, bt:data.hash, index:index});
-        }
-        if (selection.file) {
-          var exact = data.hash === selection.file.torrent_hash && files.some(function (file) {
-            return file.index === selection.file.id && file.name === selection.file.path;
-          });
-          if (exact) return playFile(selection.file.id);
-          return notify('Приймач Kodi не надав список відеофайлів.');
-        }
-        var keepNative=!!rowRoute(config);
-        if (files.length === 1 && !keepNative) return playFile(files[0].index);
-        if (stockPicker) {
-          if (setStockOpened) setStockOpened.call(torrent, selection.onOpened || null);
-          if (stockPicker.open(data.hash, selection.movie, files, playFile, keepNative)) return;
-          if (setStockOpened) setStockOpened.call(torrent, null);
-        }
-        if (files.length === 1) return playFile(files[0].index);
-        var choices = files.map(function (file) {
-          var item = {title: text(file.name.slice(0, 300)), fileIndex: file.index};
-          if (typeof file.size === 'number' && file.size > 0 && isFinite(file.size)) {
-            item.subtitle = text(t('{size} GiB', {size: (file.size / 1073741824).toFixed(2)}));
+            run('POST', '/v1/play-file', command, function (result) {
+              if(observer)observer.confirm(result);
+              else if(result && result.accepted===true)stopRow();
+              if(localSlot(config)) {
+                if(result.accepted === true && result.playing === true)show(config.slot==='fel'?'Kodi FEL Test · webOS':'Kodi · LG webOS');
+                else notify('Kodi прийняв відеофайл.');
+              } else notify(result.accepted === true && result.playing === true ?
+                'Kodi почав відтворення. Якщо потрібно, перемкніть телевізор на HDMI приставки.' : 'Kodi прийняв відеофайл.');
+              if (!stockData && selection.onOpened) selection.onOpened();
+              if (stockData && player.listener && typeof player.listener.send === 'function') {
+                player.listener.send('external', stockData);
+              }
+            }, 125000, config, {ticket: data.ticket, observer:observer, message: 'Готуємо відео для Kodi…'},
+              {input: stockData || selection.input || selection.file, bt:data.hash, index:index});
           }
-          return item;
-        });
-        choose(t('Виберіть файл для Kodi'), choices, function (file) {
-          playFile(file.fileIndex);
-        }, previous);
+          if (selection.file) {
+            var exact = data.hash === selection.file.torrent_hash && files.some(function (file) {
+              return file.index === selection.file.id && file.name === selection.file.path;
+            });
+            if (exact) return playFile(selection.file.id);
+            return notify('Приймач Kodi не надав список відеофайлів.');
+          }
+          var keepNative=!!rowRoute(config) || receiverClock;
+          if (files.length === 1 && !keepNative) return playFile(files[0].index);
+          if (stockPicker) {
+            if (setStockOpened) setStockOpened.call(torrent, selection.onOpened || null);
+            if (stockPicker.open(data.hash, selection.movie, files, playFile, keepNative)) return;
+            if (setStockOpened) setStockOpened.call(torrent, null);
+          }
+          if (files.length === 1) return playFile(files[0].index);
+          var choices = files.map(function (file) {
+            var item = {title: text(file.name.slice(0, 300)), fileIndex: file.index};
+            if (typeof file.size === 'number' && file.size > 0 && isFinite(file.size)) {
+              item.subtitle = text(t('{size} GiB', {size: (file.size / 1073741824).toFixed(2)}));
+            }
+            return item;
+          });
+          choose(t('Виберіть файл для Kodi'), choices, function (file) {
+            playFile(file.fileIndex);
+          }, previous);
+        }
       }, 75000, null, {message: 'TorrServer готує список файлів.'});
     }
 
@@ -1344,6 +1546,7 @@
     player.play.lampaReceiverChoice = 1;
     player.play.lampaRowClock = 1;
     recoverStop();
+    playbackProgress.restore();
 
     var torrent = lampa.Torrent;
     var setStockOpened = torrent && typeof torrent.opened === 'function' ? torrent.opened : null;
@@ -1513,3 +1716,4 @@
     });
   }
 }(typeof window === 'object' ? window : this));
+
