@@ -140,6 +140,34 @@
     // Tracks Probe expects a playable URL. TS Tracks Probe expects a real
     // infohash. A receiver ticket is neither. Give their display event a
     // separate, bounded stream list. The actual click keeps its virtual row.
+    // Use the recorded caption only. Bound work and visible Unicode by
+    // complete code points. Do not propagate URLs or credentials in tags.
+    function trackLabel(tags, key) {
+      if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return '';
+      var names = [key, key.toUpperCase(), key.charAt(0).toUpperCase() + key.slice(1)];
+      var result = '';
+      for (var k = 0; k < names.length; k++) {
+        if (!Object.prototype.hasOwnProperty.call(tags, names[k])) continue;
+        var v = tags[names[k]];
+        if (typeof v !== 'string' || v.length > 1024) return '';
+        v = v.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ')
+          .replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+          .replace(/\s+/g, ' ').trim();
+        if (!v) continue;
+        if (/(?:[a-z][a-z0-9+.-]*:\/\/|magnet:\?|(?:api[_-]?key|token|pass(?:word)?|authorization|x-lampa-key)\s*[:=]|bearer\s+\S|^[a-z]:[\\/]|^\\\\|^\/)/i.test(v)) return '';
+        if (result && v !== result) return '';
+        result = v;
+      }
+      if (!result) return '';
+      var glyphs = result.match(/[\ud800-\udbff][\udc00-\udfff]|[^\ud800-\udfff]/g);
+      return glyphs ? glyphs.slice(0, 96).join('').trim() + (glyphs.length > 96 ? '…' : '') : '';
+    }
+
+    function knownMediaInfo() {
+      var mi = env && env.mediainfo;
+      return !!(mi && mi.version === '1.2' && typeof mi.clearCache === 'function');
+    }
+
     function safeStreams(raw) {
       if (!Array.isArray(raw) || raw.length > 96) return [];
       var out = [];
@@ -155,6 +183,9 @@
           }
         } else {
           s.tags = {language: word(row.tags && row.tags.language)};
+          var name = trackLabel(row.tags, 'title'), handler = trackLabel(row.tags, 'handler_name');
+          if (name) s.tags.title = name;
+          if (handler) s.tags.handler_name = handler;
           if (row.codec_type === 'audio') {
             s.channel_layout = word(row.channel_layout);
             if (/^[1-9]\d{0,8}$/.test(String(row.bit_rate))) s.bit_rate = Number(row.bit_rate);
@@ -257,6 +288,8 @@
         else if (s.codec_type === 'audio') title = [lang.toUpperCase(), label, s.channel_layout,
           s.bit_rate ? Math.round(s.bit_rate / 1000) + ' kb/s' : ''];
         else title = [lang.toUpperCase(),label];
+        var caption = s.tags && (s.tags.title || s.tags.handler_name);
+        if (caption) title.push(caption);
         var text = title.filter(Boolean).join(' ');
         if (text) parts.push((s.codec_type === 'subtitle' ? 'SUB ' : s.codec_type === 'audio' ? 'AUDIO ' : '') + text);
       });
@@ -275,7 +308,8 @@
       if (typeof listener.send !== 'function') return;
       session.hints = [];
       function prepare() {
-        if (env && (env.plugin_ts_tracks_probe_ready || env.plugin_tracks_ready)) {
+        if (env && (env.plugin_ts_tracks_probe_ready || env.plugin_tracks_ready || knownMediaInfo() ||
+                    (meta && Array.isArray(meta.ffprobe)))) {
           try { streamHints(session,files,hash,meta); } catch (_) { session.hints = []; }
         }
       }
@@ -299,15 +333,28 @@
           onRender(ev);
           discardSummary();
           prepare();
-          var both = env && env.plugin_tracks_ready && env.plugin_ts_tracks_probe_ready;
-          var hints = !both && session.hints.length ? session.hints : [];
+          // MediaInfo 1.2 coexists with both probes. A single text-only
+          // summary avoids duplicate rows and preserves the whole caption.
+          // The two stock buses also expose a subscriber count. Additional
+          // renderers can include a legacy Tracks instance without a marker.
+          // Read the count only, never alter the subscriber collection.
+          var subscribers = listener._listeners && listener._listeners.torrent_file;
+          var single = env && !!env.plugin_tracks_ready !== !!env.plugin_ts_tracks_probe_ready;
+          var combined = knownMediaInfo() || !single ||
+            (Array.isArray(subscribers) && subscribers.length > 2);
+          var hints = !combined && session.hints.length ? session.hints : [];
           var anchor = ev.item && (ev.item[0] || ev.item);
-          if (files.length === 1 && anchor && !hints.length && (both || session.probeStarted)) {
+          if (files.length === 1 && anchor && !hints.length && session.probeStarted) {
             session.summary = {anchor:anchor, parent:anchor.parentNode, id:r.id};
           }
           // An empty array is the explicit completed/no-metadata response
           // understood by both probes. Never submit a private ticket URI.
-          var row = Object.assign({},r,{url:'',torrent_hash:'',ffprobe:hints});
+          // Older Tracks ignores even a complete ffprobe list for a literal
+          // lowercase mp4 suffix. Normalize its display-only copy to MP4 so
+          // the plugin cannot start a socket lookup for an empty hash.
+          // Never alter the selected file path, ticket, index or play event.
+          var displayPath = typeof r.path === 'string' ? r.path.replace(/\.mp4$/, '.MP4') : '';
+          var row = Object.assign({},r,{url:'',torrent_hash:'',path:displayPath,ffprobe:hints});
           var args = Array.prototype.slice.call(arguments);
           args[1] = Object.assign({},ev,{element:row,items:ev.items.map(function(x){return x === r ? row : x;})});
           var result = original.apply(this,args);
@@ -316,7 +363,6 @@
         };
       },session.wrappers);
     }
-
 
   function open(hash, movie, files, select, awareness, meta) {
     var torrent = lampa.Torrent;
