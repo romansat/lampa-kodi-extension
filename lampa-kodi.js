@@ -297,9 +297,39 @@
       var node = doc.createElement('div');
       node.className = 'lampa-kodi-streams';
       node.dir = 'ltr';
-      node.style.cssText = 'margin-top:1em;line-height:1.5;white-space:normal;overflow-wrap:break-word';
-      node.textContent = parts.join('  ·  ');
+      // Keep the list in normal flow. Three rows fit even when the modal
+      // has already measured the file. Only our own viewport scrolls.
+      node.style.cssText = 'display:flex;flex-wrap:wrap;align-content:flex-start;box-sizing:border-box;' +
+        'width:100%;min-width:0;max-height:6em;overflow:hidden;margin-top:.6em;' +
+        'font-size:.9em;line-height:2em;white-space:normal;text-align:left;color:#fff';
+      parts.forEach(function (part) {
+        var badge = doc.createElement('span');
+        badge.style.cssText = 'display:block;box-sizing:border-box;min-width:0;max-width:100%;' +
+          'padding:0 .55em;border-radius:.4em;background:rgba(0,0,0,.45);' +
+          'box-shadow:inset 0 0 0 1px rgba(255,255,255,.22);word-wrap:break-word;overflow-wrap:break-word';
+        badge.textContent = part;
+        node.appendChild(badge);
+      });
       dest.parent.insertBefore(node,anchor.nextSibling);
+      // No new focus target or remote key handler. Cycle long lists on TVs
+      // without a pointer. Clicking the list advances it immediately.
+      function advance() {
+        var h = node.clientHeight, last = node.scrollHeight - h;
+        if (h && last > 1) node.scrollTop = node.scrollTop >= last - 1 ? 0 : Math.min(last, node.scrollTop + h);
+      }
+      function cycle() {
+        if (active !== session || session.ownSummary !== node || node.parentNode !== dest.parent) return;
+        advance();
+        if (!node.clientHeight || node.scrollHeight > node.clientHeight + 1)
+          session.summaryTimer = env.setTimeout(cycle, 6000);
+      }
+      node.onclick = function (ev) {
+        ev.stopPropagation();
+        env.clearTimeout(session.summaryTimer);
+        advance();
+        session.summaryTimer = env.setTimeout(cycle, 6000);
+      };
+      session.summaryTimer = env.setTimeout(cycle, 6000);
       session.summary = null;
       session.ownSummary = node;
     }
@@ -315,6 +345,9 @@
       }
       function discardSummary() {
         var own = session.ownSummary;
+        if (session.summaryTimer != null) env.clearTimeout(session.summaryTimer);
+        session.summaryTimer = null;
+        if (own) own.onclick = null;
         if (own && own.parentNode) own.parentNode.removeChild(own);
         session.ownSummary = session.summary = null;
       }
@@ -340,7 +373,8 @@
           // Read the count only, never alter the subscriber collection.
           var subscribers = listener._listeners && listener._listeners.torrent_file;
           var single = env && !!env.plugin_tracks_ready !== !!env.plugin_ts_tracks_probe_ready;
-          var combined = knownMediaInfo() || !single ||
+          // An unbounded list also overflows a single probe's renderer.
+          var combined = knownMediaInfo() || !single || session.hints.length > 6 ||
             (Array.isArray(subscribers) && subscribers.length > 2);
           var hints = !combined && session.hints.length ? session.hints : [];
           var anchor = ev.item && (ev.item[0] || ev.item);
