@@ -160,7 +160,7 @@
       }
       if (!result) return '';
       var glyphs = result.match(/[\ud800-\udbff][\udc00-\udfff]|[^\ud800-\udfff]/g);
-      return glyphs ? glyphs.slice(0, 96).join('').trim() + (glyphs.length > 96 ? '…' : '') : '';
+      return glyphs ? glyphs.join('').trim() : '';
     }
 
     function knownMediaInfo() {
@@ -168,14 +168,25 @@
       return !!(mi && mi.version === '1.2' && typeof mi.clearCache === 'function');
     }
 
-    function safeStreams(raw) {
+    function trackSeconds(v) {
+      if (typeof v !== 'string' && typeof v !== 'number') return 0;
+      var m=/^(?:(\d{1,3}):([0-5]\d):([0-5]\d)|(\d{1,6}))(?:\.\d{1,12})?$/.exec(String(v));
+      var n=m ? (m[4] ? +m[4] : +m[1]*3600 + +m[2]*60 + +m[3]) : 0;
+      return n>0 && n<=604800 ? n : 0;
+    }
+    function safeStreams(raw, format) {
       if (!Array.isArray(raw) || raw.length > 96) return [];
       var out = [];
       function word(v) { return typeof v === 'string' && /^[A-Za-z0-9 _().,+-]{1,48}$/.test(v) ? v : ''; }
       raw.forEach(function (row) {
         if (!row || ['video','audio','subtitle'].indexOf(row.codec_type) < 0) return;
         var s = {codec_type: row.codec_type, codec_name: word(row.codec_name)};
+        var tags = row.tags || {}, bps = row.bit_rate || tags.BPS || tags.bps || tags['BPS-eng'];
+        if (/^[1-9]\d{0,9}$/.test(String(bps))) s.bit_rate = Number(bps);
         if (row.codec_type === 'video') {
+          s.duration = trackSeconds(row.duration) || trackSeconds(tags.DURATION || tags.duration || tags['DURATION-eng']);
+          s.fileDuration = trackSeconds(format && format.duration);
+          s.cover = !!(row.disposition && (row.disposition.attached_pic === 1 || row.disposition.attached_pic === true || row.disposition.attached_pic === '1'));
           if (Number.isInteger(row.width) && Number.isInteger(row.height) && row.width > 0 &&
               row.width <= 16384 && row.height > 0 && row.height <= 16384) {
             s.width = row.width;
@@ -188,7 +199,7 @@
           if (handler) s.tags.handler_name = handler;
           if (row.codec_type === 'audio') {
             s.channel_layout = word(row.channel_layout);
-            if (/^[1-9]\d{0,8}$/.test(String(row.bit_rate))) s.bit_rate = Number(row.bit_rate);
+            if (Number.isInteger(row.channels) && row.channels>0 && row.channels<=64) s.channels = row.channels;
           }
         }
         out.push(s);
@@ -265,7 +276,7 @@
         if (!done && active === session && text && text.length <= limit) {
           var data = JSON.parse(text);
           var info = data && data.response && data.response.metadata || data;
-          session.hints = safeStreams(info && info.streams);
+          session.hints = safeStreams(info && info.streams,info && info.format);
           showProbeSummary(session);
         }
         end();
@@ -280,59 +291,175 @@
       var anchor = dest.anchor, doc = anchor && anchor.ownerDocument;
       if (!doc || anchor.parentNode !== dest.parent || !dest.parent ||
           !dest.parent.classList || !dest.parent.classList.contains('torrent-files')) return;
-      var parts = [];
-      session.hints.forEach(function (s) {
-        var lang = s.tags && s.tags.language || '';
-        var label = s.codec_name.toUpperCase(), title;
-        if (s.codec_type === 'video') title = [label, s.width && s.height ? s.width + '×' + s.height : ''];
-        else if (s.codec_type === 'audio') title = [lang.toUpperCase(), label, s.channel_layout,
-          s.bit_rate ? Math.round(s.bit_rate / 1000) + ' kb/s' : ''];
-        else title = [lang.toUpperCase(),label];
-        var caption = s.tags && (s.tags.title || s.tags.handler_name);
-        if (caption) title.push(caption);
-        var text = title.filter(Boolean).join(' ');
-        if (text) parts.push((s.codec_type === 'subtitle' ? 'SUB ' : s.codec_type === 'audio' ? 'AUDIO ' : '') + text);
-      });
-      if (!parts.length) return;
-      var node = doc.createElement('div');
+      var host = dest.parent, win = doc.defaultView, data = session.hints;
+      if (!win || typeof host.insertBefore !== 'function') return;
+      var locale = 'ru';
+      try { locale = String(lampa.Storage.field('language') || lampa.Storage.get('language','ru')).split(/[-_]/)[0]; } catch (_) {}
+      var labels = locale === 'uk' || locale === 'ua' ? ['Відео','Аудіодоріжки','Субтитри','Мбіт/с','Кбіт/с'] :
+        /^(ru|be)$/.test(locale) ? ['Видео','Аудиодорожки','Субтитры','Мбит/с','Кбит/с'] :
+        ['Video','Audio tracks','Subtitles','Mb/s','kb/s'];
+      function add(parent, tag, css, value) {
+        var child = doc.createElement(tag);
+        child.style.cssText = css;
+        if (value != null) child.textContent = String(value);
+        parent.appendChild(child);
+        return child;
+      }
+      function rate(bps, video) {
+        if (!bps) return '';
+        return video && bps >= 1000000 ? Math.round(bps / 100000) / 10 + ' ' + labels[3] :
+          Math.max(1, Math.round(bps / 1000)) + ' ' + labels[4];
+      }
+      var node = doc.createElement('div'), rows = [], current = -1;
       node.className = 'lampa-kodi-streams';
       node.dir = 'ltr';
-      // Keep the list in normal flow. Three rows fit even when the modal
-      // has already measured the file. Only our own viewport scrolls.
-      node.style.cssText = 'display:flex;flex-wrap:wrap;align-content:flex-start;box-sizing:border-box;' +
-        'width:100%;min-width:0;max-height:6em;overflow:hidden;margin-top:.6em;' +
-        'font-size:.9em;line-height:2em;white-space:normal;text-align:left;color:#fff';
-      parts.forEach(function (part) {
-        var badge = doc.createElement('span');
-        badge.style.cssText = 'display:block;box-sizing:border-box;min-width:0;max-width:100%;' +
-          'padding:0 .55em;border-radius:.4em;background:rgba(0,0,0,.45);' +
-          'box-shadow:inset 0 0 0 1px rgba(255,255,255,.22);word-wrap:break-word;overflow-wrap:break-word';
-        badge.textContent = part;
-        node.appendChild(badge);
+      node.style.cssText = 'display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;max-height:0;' +
+        'overflow-x:hidden;overflow-y:auto;margin-top:.65em;color:#f5f6f8;background:#1b2026;' +
+        'border-radius:.45em;line-height:1.35;text-align:left;font-weight:400;white-space:normal';
+      var videos = data.filter(function (s) { return s.codec_type === 'video' && !s.cover; });
+      var mainVideo = videos.some(function (s) { return !/^(mjpeg|png|bmp|webp)$/i.test(s.codec_name); });
+      function section(label, list, widths, cells) {
+        if (!list.length) return;
+        var title = add(node,'div','font-size:1.12em;font-weight:600;background:#272f38;padding:.4em .7em;color:#fff',label);
+        var table = add(node,'table','border-spacing:0;table-layout:fixed;width:100%;max-width:100%;font:inherit;color:inherit;text-align:left');
+        table.setAttribute('aria-label',label);
+        var cols = add(table,'colgroup','');
+        widths.forEach(function (v) { add(cols,'col','width:'+v+'%'); });
+        var body = add(table,'tbody','');
+        list.forEach(function (s,i) {
+          var tr = add(body,'tr','background:' + (i%2 ? '#202730' : '#1b2026'));
+          rows.push({el:tr, header:i ? null : title, color:tr.style.backgroundColor});
+          cells(s,i).forEach(function (v,j) {
+            var td = add(tr,'td','box-sizing:border-box;padding:.35em .42em;border-bottom:1px solid #39414a;' +
+              'font:inherit;vertical-align:middle;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;' +
+              'text-align:'+(j===widths.length-1?'right':j===0 && widths.length>4?'center':'left')+';' +
+              'color:'+(j===1 && widths.length>4?'#9ce2ec':'#f5f6f8'), v || '—');
+            if (j===2 && widths.length>4) td.dir='auto';
+          });
+        });
+      }
+      section(labels[0],videos.filter(function(s) {
+        return !(mainVideo && !s.duration && /^(mjpeg|png|bmp|webp)$/i.test(s.codec_name));
+      }),[29,25,21,25],function(s) {
+        return [s.width && s.height ? s.width+'×'+s.height : '',s.duration || s.fileDuration ? subClock(s.duration || s.fileDuration) : '',
+          s.codec_name.toUpperCase(),rate(s.bit_rate,true)];
       });
-      dest.parent.insertBefore(node,anchor.nextSibling);
-      // No new focus target or remote key handler. Cycle long lists on TVs
-      // without a pointer. Clicking the list advances it immediately.
-      function advance() {
-        var h = node.clientHeight, last = node.scrollHeight - h;
-        if (h && last > 1) node.scrollTop = node.scrollTop >= last - 1 ? 0 : Math.min(last, node.scrollTop + h);
-      }
-      function cycle() {
-        if (active !== session || session.ownSummary !== node || node.parentNode !== dest.parent) return;
-        advance();
-        if (!node.clientHeight || node.scrollHeight > node.clientHeight + 1)
-          session.summaryTimer = env.setTimeout(cycle, 6000);
-      }
-      node.onclick = function (ev) {
-        ev.stopPropagation();
-        env.clearTimeout(session.summaryTimer);
-        advance();
-        session.summaryTimer = env.setTimeout(cycle, 6000);
-      };
-      session.summaryTimer = env.setTimeout(cycle, 6000);
+      ['audio','subtitle'].forEach(function(type,n) {
+        section(labels[n+1],data.filter(function(s){return s.codec_type===type;}),
+          n ? [6,11,47,21,15] : [6,10,42,12,12,18],function(s,i) {
+            var a = [i+1,s.tags.language.toUpperCase(),s.tags.title || s.tags.handler_name,s.codec_name.toUpperCase()];
+            if (!n) a.push((s.channel_layout || '').replace(/^(\d+\.\d+)\(side\)$/i,'$1') || s.channels);
+            a.push(rate(s.bit_rate,false));
+            return a;
+          });
+      });
+      if (!rows.length) return;
+      host.insertBefore(node,anchor.nextSibling);
       session.summary = null;
       session.ownSummary = node;
+      var modal, panel, scroller, changed = [], frame = 0, keys = lampa.Keypad && lampa.Keypad.listener;
+      var listener = lampa.Listener, watch = listener && listener.follow && listener.remove;
+      function live() {
+        return active === session && session.ownSummary === node && node.parentNode === host &&
+          anchor.parentNode === host && doc.documentElement.contains(node);
+      }
+      function style(el,k,v) {
+        if (!el) return;
+        var prev = el.style.getPropertyValue(k), priority = el.style.getPropertyPriority(k);
+        el.style.setProperty(k,v,'important');
+        var written = el.style.getPropertyValue(k);
+        changed.push(function() {
+          if (el.style.getPropertyValue(k)===written) {
+            if (prev) el.style.setProperty(k,prev,priority);
+            else el.style.removeProperty(k);
+          }
+        });
+      }
+      function px(el,key) { return el ? parseFloat(win.getComputedStyle(el)[key]) || 0 : 0; }
+      function fit() {
+        frame = 0;
+        if (!live()) return;
+        if (!modal) {
+          modal = host.closest('.modal');
+          panel = host.closest('.modal__content');
+          scroller = host.closest('.scroll__content');
+          // Only the modal containing this exact virtual file owns these styles.
+          if (modal && panel && modal.contains(panel)) {
+            style(modal,'background-color','#10151c');
+            style(panel,'background-color','#232930');
+            style(panel,'overflow','hidden');
+            style(panel,'box-sizing','border-box');
+            style(scroller,'overflow','hidden');
+            style(host.closest('.scroll--mask'),'-webkit-mask-image','none');
+          }
+        }
+        node.style.fontSize = Math.min(px(host,'fontSize') || 18, Math.max(12,node.clientWidth/56))+'px';
+        var top = node.getBoundingClientRect().top;
+        var end = win.innerHeight - px(modal,'paddingBottom') - px(panel,'paddingBottom');
+        var reserved = px(scroller,'paddingBottom') + px(host,'paddingBottom');
+        var bound = px(scroller,'maxHeight');
+        if (scroller && bound && /px$/.test(win.getComputedStyle(scroller).maxHeight))
+          end = Math.min(end,scroller.getBoundingClientRect().top + bound);
+        if (panel && px(panel,'maxHeight') && /px$/.test(win.getComputedStyle(panel).maxHeight))
+          end = Math.min(end,panel.getBoundingClientRect().top + px(panel,'maxHeight')-px(panel,'paddingBottom'));
+        node.style.maxHeight = Math.max(0,Math.floor(end-top-reserved-4))+'px';
+      }
+      function schedule() {
+        if (!frame) frame=win.requestAnimationFrame(fit);
+      }
+      function wheel(e) {
+        // Native scrolling stays in this viewport, not the parent Navigator.
+        if (live() && node.scrollHeight>node.clientHeight+1) e.stopPropagation();
+      }
+      function keydown(e) {
+        if (!e || e.enabled===false || !live() || !node.clientHeight || node.scrollHeight<=node.clientHeight+1) return;
+        var step = e.code===40 ? 1 : e.code===38 ? -1 : 0;
+        if (!step || !e.event || e.event.defaultPrevented || !lampa.Controller ||
+          !lampa.Controller.enabled || (lampa.Controller.enabled() || {}).name!=='modal' ||
+          (modal && modal.getClientRects().length===0)) return;
+        var focused = host.querySelector('.selector.focus');
+        if (focused && focused!==anchor) return;
+        var view=node.getBoundingClientRect(), prev=rows[current], r, target;
+        if (prev) {
+          r=prev.el.getBoundingClientRect();
+          if ((step>0 && r.bottom>view.bottom+1) || (step<0 && r.top<view.top-1)) {
+            node.scrollTop+=step*Math.max(1,Math.min(node.clientHeight*.8,step>0?r.bottom-view.bottom:view.top-r.top));
+            e.event.preventDefault();
+            return;
+          }
+          prev.el.style.backgroundColor=prev.color;
+        }
+        current=Math.min(rows.length-1,Math.max(-1,current+step));
+        target=rows[current];
+        if (!target) node.scrollTop=0;
+        else {
+          target.el.style.backgroundColor='#275365';
+          r=target.el.getBoundingClientRect();
+          var start=target.header && r.bottom-target.header.getBoundingClientRect().top <= node.clientHeight ?
+            target.header.getBoundingClientRect().top : r.top;
+          if (start<view.top || r.height>node.clientHeight) node.scrollTop+=Math.floor(start-view.top);
+          else if (r.bottom>view.bottom) node.scrollTop+=Math.ceil(r.bottom-view.bottom);
+        }
+        e.event.preventDefault();
+      }
+      session.dropTable=function() {
+        if (frame) win.cancelAnimationFrame(frame);
+        win.removeEventListener('resize',schedule);
+        if (watch) listener.remove('resize_end',schedule);
+        node.removeEventListener('wheel',wheel);
+        node.removeEventListener('mousewheel',wheel);
+        if (keys && keys.remove && keys.follow) keys.remove('keydown',keydown);
+        restore(changed);
+      };
+      win.addEventListener('resize',schedule);
+      if (watch) listener.follow('resize_end',schedule);
+      node.addEventListener('wheel',wheel);
+      node.addEventListener('mousewheel',wheel);
+      if (keys && keys.remove && keys.follow) keys.follow('keydown',keydown);
+      schedule();
     }
+
+
 
     function adaptProbe(listener, session, files, hash, meta) {
       if (typeof listener.send !== 'function') return;
@@ -345,9 +472,8 @@
       }
       function discardSummary() {
         var own = session.ownSummary;
-        if (session.summaryTimer != null) env.clearTimeout(session.summaryTimer);
-        session.summaryTimer = null;
-        if (own) own.onclick = null;
+        if (session.dropTable) session.dropTable();
+        session.dropTable = null;
         if (own && own.parentNode) own.parentNode.removeChild(own);
         session.ownSummary = session.summary = null;
       }
@@ -366,18 +492,16 @@
           onRender(ev);
           discardSummary();
           prepare();
-          // MediaInfo 1.2 coexists with both probes. A single text-only
-          // summary avoids duplicate rows and preserves the whole caption.
-          // The two stock buses also expose a subscriber count. Additional
-          // renderers can include a legacy Tracks instance without a marker.
-          // Read the count only, never alter the subscriber collection.
+          // A real file row gets one local table, even with a single probe.
+          // Keep the original event contract for consumers without a DOM.
+          var anchor = ev.item && (ev.item[0] || ev.item);
+          var local = anchor && anchor.ownerDocument && anchor.parentNode && anchor.parentNode.classList &&
+            anchor.parentNode.classList.contains('torrent-files');
           var subscribers = listener._listeners && listener._listeners.torrent_file;
           var single = env && !!env.plugin_tracks_ready !== !!env.plugin_ts_tracks_probe_ready;
-          // An unbounded list also overflows a single probe's renderer.
-          var combined = knownMediaInfo() || !single || session.hints.length > 6 ||
+          var combined = local || knownMediaInfo() || !single || session.hints.length > 6 ||
             (Array.isArray(subscribers) && subscribers.length > 2);
           var hints = !combined && session.hints.length ? session.hints : [];
-          var anchor = ev.item && (ev.item[0] || ev.item);
           if (files.length === 1 && anchor && !hints.length && session.probeStarted) {
             session.summary = {anchor:anchor, parent:anchor.parentNode, id:r.id};
           }
